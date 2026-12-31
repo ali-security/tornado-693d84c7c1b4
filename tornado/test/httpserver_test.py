@@ -1030,11 +1030,15 @@ class GzipBaseTest(object):
 
 class GzipTest(GzipBaseTest, AsyncHTTPTestCase):
     def get_httpserver_options(self):
-        return dict(decompress_request=True)
+        return dict(decompress_request=True, max_body_size=100)
 
     def test_gzip(self):
         response = self.post_gzip('foo=bar')
         self.assertEquals(json_decode(response.body), {u'foo': [u'bar']})
+
+    def test_size_limit(self):
+        with ExpectLog(gen_log, '.*decompressed body too large'):
+            self.post_gzip('x' * 101)
 
 
 class GzipUnsupportedTest(GzipBaseTest, AsyncHTTPTestCase):
@@ -1372,6 +1376,57 @@ class BodyLimitsTest(AsyncHTTPTestCase):
             self.assertEqual(data, b'HTTP/1.1 400 Bad Request\r\n\r\n')
         finally:
             stream.close()
+
+
+class GzipBodyLimitsTest(BodyLimitsTest):
+    # set_max_body_size() applies to the decompressed body as well as to
+    # the compressed one, whether it lowers or raises the limit.
+    def get_httpserver_options(self):
+        return dict(body_timeout=3600, max_body_size=4096, decompress_request=True)
+
+    def fetch_gzip(self, path, size, chunked=False):
+        bytesio = BytesIO()
+        gzip_file = gzip.GzipFile(mode='w', fileobj=bytesio)
+        gzip_file.write(b'a' * size)
+        gzip_file.close()
+        body = bytesio.getvalue()
+        self.assertLess(len(body), 1024)
+        if chunked:
+            kwargs = dict(body_producer=lambda write: write(body))
+        else:
+            kwargs = dict(body=body)
+        return self.fetch(path, method='PUT', headers={'Content-Encoding': 'gzip'},
+                          **kwargs)
+
+    def test_gzip_small_body(self):
+        for path in ['/buffered', '/streaming', '/streaming?expected_size=2048']:
+            for chunked in [False, True]:
+                with subTest(self, path=path, chunked=chunked):
+                    response = self.fetch_gzip(path, 2048, chunked=chunked)
+                    self.assertEqual(response.body, b'2048')
+
+    def test_gzip_large_body(self):
+        for path in ['/buffered', '/streaming']:
+            for chunked in [False, True]:
+                with subTest(self, path=path, chunked=chunked):
+                    with ExpectLog(gen_log, '.*decompressed body too large'):
+                        response = self.fetch_gzip(path, 10240, chunked=chunked)
+                    self.assertEqual(response.code, 400)
+
+    def test_gzip_streaming_override_lower(self):
+        for chunked in [False, True]:
+            with subTest(self, chunked=chunked):
+                with ExpectLog(gen_log, '.*decompressed body too large'):
+                    response = self.fetch_gzip('/streaming?expected_size=1024', 2048,
+                                               chunked=chunked)
+                self.assertEqual(response.code, 400)
+
+    def test_gzip_streaming_override_higher(self):
+        for chunked in [False, True]:
+            with subTest(self, chunked=chunked):
+                response = self.fetch_gzip('/streaming?expected_size=10240', 10240,
+                                           chunked=chunked)
+                self.assertEqual(response.body, b'10240')
 
 
 class LegacyInterfaceTest(AsyncHTTPTestCase):

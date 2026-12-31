@@ -54,6 +54,9 @@ class _ExceptionLoggingContext(object):
 
     def __exit__(self, typ, value, tb):
         if value is not None:
+            # Let HTTPInputError pass through to higher-level handler
+            if isinstance(value, httputil.HTTPInputError):
+                return None
             self.logger.error("Uncaught exception", exc_info=(typ, value, tb))
             raise _QuietException
 
@@ -150,7 +153,11 @@ class HTTP1Connection(httputil.HTTPConnection):
         been read.
         """
         if self.params.decompress:
-            delegate = _GzipMessageDelegate(delegate, self.params.chunk_size)
+            # The limit is read when data arrives, not now, because the
+            # delegate may change it with set_max_body_size() in
+            # headers_received.
+            delegate = _GzipMessageDelegate(
+                delegate, self.params.chunk_size, lambda: self._max_body_size)
         return self._read_message(delegate)
 
     @gen.coroutine
@@ -630,9 +637,11 @@ class HTTP1Connection(httputil.HTTPConnection):
 class _GzipMessageDelegate(httputil.HTTPMessageDelegate):
     """Wraps an `HTTPMessageDelegate` to decode ``Content-Encoding: gzip``.
     """
-    def __init__(self, delegate, chunk_size):
+    def __init__(self, delegate, chunk_size, get_max_body_size):
         self._delegate = delegate
         self._chunk_size = chunk_size
+        self._get_max_body_size = get_max_body_size
+        self._decompressed_body_size = 0
         self._decompressor = None
 
     def headers_received(self, start_line, headers):
@@ -654,6 +663,9 @@ class _GzipMessageDelegate(httputil.HTTPMessageDelegate):
                 decompressed = self._decompressor.decompress(
                     compressed_data, self._chunk_size)
                 if decompressed:
+                    self._decompressed_body_size += len(decompressed)
+                    if self._decompressed_body_size > self._get_max_body_size():
+                        raise httputil.HTTPInputError("decompressed body too large")
                     ret = self._delegate.data_received(decompressed)
                     if ret is not None:
                         yield ret

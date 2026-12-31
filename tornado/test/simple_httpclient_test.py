@@ -4,6 +4,7 @@ import collections
 from contextlib import closing
 import errno
 import gzip
+from io import BytesIO
 import logging
 import os
 import re
@@ -811,6 +812,36 @@ class MaxBodySizeTest(AsyncHTTPTestCase):
         with ExpectLog(gen_log, "Malformed HTTP message from None: Content-Length too long"):
             with self.assertRaises(HTTPStreamClosedError):
                 self.fetch('/large', raise_error=True)
+
+
+class MaxDecompressedBodySizeTest(AsyncHTTPTestCase):
+    # A small gzip response that decompresses to more than max_body_size
+    # (a "gzip bomb") is rejected instead of being buffered in memory.
+    def get_app(self):
+        class GzipBody(RequestHandler):
+            def get(self):
+                bytesio = BytesIO()
+                gzip_file = gzip.GzipFile(mode='w', fileobj=bytesio)
+                gzip_file.write(b'a' * int(self.get_argument('size')))
+                gzip_file.close()
+                self.set_header('Content-Encoding', 'gzip')
+                self.write(bytesio.getvalue())
+
+        return Application([('/gzip', GzipBody)])
+
+    def get_http_client(self):
+        return SimpleAsyncHTTPClient(max_body_size=1024 * 64)
+
+    def test_small_body(self):
+        response = self.fetch('/gzip?size=%d' % (1024 * 64))
+        response.rethrow()
+        self.assertEqual(response.body, b'a' * 1024 * 64)
+
+    def test_large_body(self):
+        with ExpectLog(gen_log,
+                       "Malformed HTTP message from None: decompressed body too large"):
+            with self.assertRaises(HTTPStreamClosedError):
+                self.fetch('/gzip?size=%d' % (1024 * 1024), raise_error=True)
 
 
 class MaxBufferSizeTest(AsyncHTTPTestCase):
