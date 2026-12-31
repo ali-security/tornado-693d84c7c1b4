@@ -2,7 +2,7 @@ from __future__ import absolute_import, division, print_function
 
 from tornado import gen, netutil
 from tornado.concurrent import Future
-from tornado.escape import json_decode, json_encode, utf8, _unicode, recursive_unicode, native_str
+from tornado.escape import json_decode, json_encode, utf8, _unicode, recursive_unicode, native_str, url_escape  # noqa: E501
 from tornado.http1connection import HTTP1Connection
 from tornado.httpclient import HTTPError
 from tornado.httpserver import HTTPServer
@@ -13,12 +13,14 @@ from tornado.log import gen_log, app_log
 from tornado.netutil import ssl_options_to_context
 from tornado.simple_httpclient import SimpleAsyncHTTPClient
 from tornado.testing import AsyncHTTPTestCase, AsyncHTTPSTestCase, AsyncTestCase, ExpectLog, gen_test  # noqa: E501
-from tornado.test.util import unittest, skipOnTravis
+from tornado.test.util import unittest, skipOnTravis, subTest
 from tornado.web import Application, RequestHandler, stream_request_body
+from tornado import web
 
 from contextlib import closing
 import datetime
 import gzip
+import logging
 import os
 import shutil
 import socket
@@ -323,11 +325,26 @@ class TypeCheckHandler(RequestHandler):
                                                          actual_type)
 
 
+class PostEchoHandler(RequestHandler):
+    def post(self, *path_args):
+        self.write(dict(echo=self.get_argument("data")))
+
+
+class PostEchoGBKHandler(PostEchoHandler):
+    def decode_argument(self, value, name=None):
+        try:
+            return value.decode("gbk")
+        except Exception:
+            raise web.HTTPError(400, "invalid gbk bytes: %r" % value)
+
+
 class HTTPServerTest(AsyncHTTPTestCase):
     def get_app(self):
         return Application([("/echo", EchoHandler),
                             ("/typecheck", TypeCheckHandler),
                             ("//doubleslash", EchoHandler),
+                            ("/post_utf8", PostEchoHandler),
+                            ("/post_gbk", PostEchoGBKHandler),
                             ])
 
     def test_query_string_encoding(self):
@@ -363,20 +380,44 @@ class HTTPServerTest(AsyncHTTPTestCase):
         self.assertEqual(200, response.code)
         self.assertEqual(json_decode(response.body), {})
 
-    def test_malformed_body(self):
-        # parse_qs is pretty forgiving, but it will fail on python 3
-        # if the data is not utf8.  On python 2 parse_qs will work,
-        # but then the recursive_unicode call in EchoHandler will
-        # fail.
-        if str is bytes:
-            return
-        with ExpectLog(gen_log, 'Invalid x-www-form-urlencoded body'):
-            response = self.fetch(
-                '/echo', method="POST",
-                headers={'Content-Type': 'application/x-www-form-urlencoded'},
-                body=b'\xe9')
-        self.assertEqual(200, response.code)
-        self.assertEqual(b'{}', response.body)
+    def test_post_encodings(self):
+        headers = {'Content-Type': 'application/x-www-form-urlencoded'}
+        uni_text = u'chinese: \u5f20\u4e09'
+        for enc in ('utf8', 'gbk'):
+            for quote in (True, False):
+                with subTest(self, enc=enc, quote=quote):
+                    bin_text = uni_text.encode(enc)
+                    if quote:
+                        bin_text = utf8(url_escape(bin_text, plus=False))
+                    response = self.fetch(
+                        '/post_' + enc, method="POST", headers=headers,
+                        body=(b'data=' + bin_text))
+                    self.assertEqual(json_decode(response.body), {u'echo': uni_text})
+
+    def test_malformed_multipart_body(self):
+        # A multipart body made of many invalid parts used to log a warning
+        # for every part while parsing carried on (CVE-2025-47287). It must
+        # now be rejected with a 400 response and a single log line.
+        records = []
+
+        class RecordingFilter(logging.Filter):
+            def filter(self, record):
+                if record.levelno >= logging.WARNING:
+                    records.append(record)
+                return True
+
+        recording_filter = RecordingFilter()
+        gen_log.addFilter(recording_filter)
+        try:
+            with ExpectLog(gen_log, '.*Invalid body'):
+                response = self.fetch(
+                    '/echo', method="POST",
+                    headers={'Content-Type': 'multipart/form-data; boundary=1234'},
+                    body=b'--1234\r\nFoo\r\n' * 1000 + b'--1234--\r\n')
+        finally:
+            gen_log.removeFilter(recording_filter)
+        self.assertEqual(400, response.code)
+        self.assertEqual(1, len(records))
 
 
 class HTTPServerRawTest(AsyncHTTPTestCase):
@@ -1001,9 +1042,9 @@ class GzipUnsupportedTest(GzipBaseTest, AsyncHTTPTestCase):
         # Gzip support is opt-in; without it the server fails to parse
         # the body (but parsing form bodies is currently just a log message,
         # not a fatal error).
-        with ExpectLog(gen_log, "Unsupported Content-Encoding"):
+        with ExpectLog(gen_log, ".*Unsupported Content-Encoding"):
             response = self.post_gzip('foo=bar')
-        self.assertEquals(json_decode(response.body), {})
+        self.assertEqual(response.code, 400)
 
 
 class StreamingChunkSizeTest(AsyncHTTPTestCase):

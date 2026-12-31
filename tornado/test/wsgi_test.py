@@ -1,10 +1,12 @@
 from __future__ import absolute_import, division, print_function
+from io import BytesIO
 from wsgiref.validate import validator
 
 from tornado.escape import json_decode
-from tornado.test.httpserver_test import TypeCheckHandler
+from tornado.log import gen_log
+from tornado.test.httpserver_test import EchoHandler, TypeCheckHandler
 from tornado.test.util import ignore_deprecation
-from tornado.testing import AsyncHTTPTestCase
+from tornado.testing import AsyncHTTPTestCase, ExpectLog
 from tornado.web import RequestHandler, Application
 from tornado.wsgi import WSGIApplication, WSGIContainer, WSGIAdapter
 
@@ -66,6 +68,32 @@ class WSGIAdapterTest(AsyncHTTPTestCase):
         response = self.fetch("/typecheck", method="POST", body="foo=bar", headers=headers)
         data = json_decode(response.body)
         self.assertEqual(data, {})
+
+    def test_malformed_body(self):
+        # The body is parsed in RequestHandler._execute, so a malformed
+        # form body seen through WSGIAdapter is rejected with a 400 instead
+        # of being logged once per invalid part (CVE-2025-47287).
+        body = b'--1234\r\nFoo\r\n' * 1000 + b'--1234--\r\n'
+        environ = {
+            'REQUEST_METHOD': 'POST',
+            'SCRIPT_NAME': '',
+            'PATH_INFO': '/echo',
+            'CONTENT_TYPE': 'multipart/form-data; boundary=1234',
+            'CONTENT_LENGTH': str(len(body)),
+            'SERVER_NAME': 'localhost',
+            'wsgi.url_scheme': 'http',
+            'wsgi.input': BytesIO(body),
+        }
+        statuses = []
+
+        def start_response(status, response_headers):
+            statuses.append(status)
+
+        with ignore_deprecation():
+            adapter = WSGIAdapter(Application([("/echo", EchoHandler)]))
+        with ExpectLog(gen_log, '.*Invalid body'):
+            adapter(environ, start_response)
+        self.assertEqual(statuses, ['400 Bad Request'])
 
 
 # This is kind of hacky, but run some of the HTTPServer and web tests

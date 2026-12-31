@@ -238,7 +238,8 @@ class WSGIAdapter(object):
         request = httputil.HTTPServerRequest(
             method, uri, "HTTP/1.1", headers=headers, body=body,
             host=host, connection=connection)
-        request._parse_body()
+        # Note that the body gets parsed in RequestHandler._execute so it can be in
+        # the right exception handler scope.
         self.application(request)
         if connection._error:
             raise connection._error
