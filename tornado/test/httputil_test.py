@@ -4,7 +4,8 @@ from __future__ import absolute_import, division, print_function
 from tornado.httputil import (
     url_concat, parse_multipart_form_data, HTTPHeaders, format_timestamp,
     HTTPServerRequest, parse_request_start_line, parse_cookie, qs_to_qsl,
-    HTTPInputError, _unquote_cookie, _unquote_replace
+    HTTPInputError, _unquote_cookie, _unquote_replace,
+    ParseMultipartConfig, parse_body_arguments,
 )
 from tornado.escape import utf8, native_str
 from tornado.util import PY3
@@ -274,6 +275,73 @@ Foo
         file = files["files"][0]
         self.assertEqual(file["filename"], "ab.txt")
         self.assertEqual(file["body"], b"Foo")
+
+    def test_multipart_config(self):
+        boundary = b"1234"
+        body = b"""--1234
+Content-Disposition: form-data; name="files"; filename="ab.txt"
+
+--1234--""".replace(
+            b"\n", b"\r\n"
+        )
+        config = ParseMultipartConfig()
+        args, files = {}, {}
+        parse_multipart_form_data(boundary, body, args, files, config=config)
+        self.assertEqual(files["files"][0]["filename"], "ab.txt")
+
+        config_no_parts = ParseMultipartConfig(max_parts=0)
+        with self.assertRaises(HTTPInputError) as cm:
+            parse_multipart_form_data(
+                boundary, body, args, files, config=config_no_parts
+            )
+        self.assertIn("too many parts", str(cm.exception))
+
+        config_small_headers = ParseMultipartConfig(max_part_header_size=10)
+        with self.assertRaises(HTTPInputError) as cm:
+            parse_multipart_form_data(
+                boundary, body, args, files, config=config_small_headers
+            )
+        self.assertIn("header too large", str(cm.exception))
+
+        config_disabled = ParseMultipartConfig(enabled=False)
+        with self.assertRaises(HTTPInputError) as cm:
+            parse_multipart_form_data(
+                boundary, body, args, files, config=config_disabled
+            )
+        self.assertIn("multipart/form-data parsing is disabled", str(cm.exception))
+
+    def test_multipart_default_limits(self):
+        # The default limits apply on the request-body path: a body made of
+        # many tiny parts, or a part with an oversized header block, must be
+        # rejected before any of it is parsed.
+        content_type = "multipart/form-data; boundary=1234"
+        part = (b'--1234\r\nContent-Disposition: form-data; name="a"\r\n'
+                b'\r\nb\r\n')
+        args, files = {}, {}
+
+        many_parts = part * 200 + b"--1234--\r\n"
+        with self.assertRaises(HTTPInputError) as cm:
+            parse_body_arguments(content_type, many_parts, args, files)
+        self.assertIn("too many parts", str(cm.exception))
+        self.assertEqual(args, {})
+
+        big_header = (b'--1234\r\nContent-Disposition: form-data; name="a"\r\n'
+                      b'X-Padding: ' + b'x' * (11 * 1024) + b'\r\n\r\nb\r\n'
+                      b'--1234--\r\n')
+        with self.assertRaises(HTTPInputError) as cm:
+            parse_body_arguments(content_type, big_header, args, files)
+        self.assertIn("header too large", str(cm.exception))
+        self.assertEqual(args, {})
+
+        with self.assertRaises(HTTPInputError):
+            parse_body_arguments("multipart/form-dataxyz; boundary=1234",
+                                 part + b"--1234--\r\n", args, files)
+        self.assertEqual(args, {})
+
+        # Bodies within the default limits are still accepted.
+        parse_body_arguments(content_type, part * 10 + b"--1234--\r\n",
+                             args, files)
+        self.assertEqual(args["a"], [b"b"] * 10)
 
 
 class HTTPHeadersTest(unittest.TestCase):
