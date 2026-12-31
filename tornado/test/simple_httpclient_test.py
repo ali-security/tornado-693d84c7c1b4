@@ -11,7 +11,7 @@ import socket
 import ssl
 import sys
 
-from tornado.escape import to_unicode, utf8
+from tornado.escape import to_unicode, utf8, json_decode, url_escape
 from tornado import gen
 from tornado.httpclient import AsyncHTTPClient
 from tornado.httputil import HTTPHeaders, ResponseStartLine
@@ -27,6 +27,7 @@ from tornado.test import httpclient_test
 from tornado.testing import (AsyncHTTPTestCase, AsyncHTTPSTestCase, AsyncTestCase,
                              ExpectLog, gen_test)
 from tornado.test.util import skipOnTravis, skipIfNoIPv6, refusing_port, skipBefore35, exec_test
+from tornado.test.util import subTest
 from tornado.web import RequestHandler, Application, url, stream_request_body
 
 
@@ -35,6 +36,70 @@ class SimpleHTTPClientCommonTestCase(httpclient_test.HTTPClientCommonTestCase):
         client = SimpleAsyncHTTPClient(force_instance=True)
         self.assertTrue(isinstance(client, SimpleAsyncHTTPClient))
         return client
+
+    # This test uses the /echo_headers handler and the get_url2 helper defined in
+    # HTTPClientCommonTestCase, but it lives here rather than there because stripping
+    # these headers is implemented in simple_httpclient: curl_httpclient leaves
+    # redirects to libcurl, so running it there would assert libcurl's notion of a
+    # cross-origin redirect instead of tornado's.
+    def test_strip_headers_on_redirect(self):
+        # Ensure that headers that should be stripped on cross-origin redirects
+        # are stripped, even if the redirect is to a different port on localhost.
+        test_cases = [
+            ("manual auth header", dict(headers={"Authorization": "secret"}), ""),
+            ("credentials in URL", dict(), "me:secret"),
+            ("auth parameters", dict(auth_username="me", auth_password="secret"), ""),
+            ("manual cookie header", dict(headers={"Cookie": "secret"}), ""),
+        ]
+        for name, case_kwargs, url_creds in test_cases:
+            # This version doesn't send a User-Agent header unless asked to, so set one
+            # explicitly: it is the canary proving that the headers which should not be
+            # stripped still make it through the redirect.
+            kwargs = dict(case_kwargs, user_agent="test-agent")
+            with subTest(self, name=name, origin="different"):
+                url = self.get_url(
+                    "/redirect?url=%s&status=302" % self.get_url2("/echo_headers"))
+                if url_creds:
+                    # Only add credentials to the outer URL being fetched, not to the
+                    # "url" query parameter (the redirect target), which also starts
+                    # with "http://". Otherwise the redirect's Location header would
+                    # carry its own explicit credentials for the new origin, which
+                    # libcurl legitimately honors instead of stripping.
+                    url = url.replace("http://", "http://%s@" % url_creds, 1)
+                response = self.fetch(url, **kwargs)
+                response.rethrow()
+                echoed_headers = json_decode(response.body)
+                # Confirm that non-auth headers are getting through
+                self.assertIn("User-Agent", echoed_headers)
+                # Auth headers are stripped, however they were set.
+                self.assertNotIn("Authorization", echoed_headers)
+                self.assertNotIn("Cookie", echoed_headers)
+            with subTest(self, name=name, origin="same"):
+                url = self.get_url(
+                    "/redirect?url=%s&status=302" % self.get_url("/echo_headers"))
+                if url_creds:
+                    url = url.replace("http://", "http://%s@" % url_creds, 1)
+                response = self.fetch(url, **kwargs)
+                response.rethrow()
+                echoed_headers = json_decode(response.body)
+                # Confirm that non-auth headers are getting through
+                self.assertIn("User-Agent", echoed_headers)
+                if name == "credentials in URL":
+                    # Some libcurl versions (known regression as of 8.20/8.21,
+                    # still present as of curl's git master) drop credentials
+                    # embedded in the URL across a same-origin redirect whose
+                    # Location header is an absolute URL, even though they
+                    # should be preserved. This isn't a security concern
+                    # (nothing is leaked to another origin), so just don't
+                    # assert on it either way here. (simple_httpclient compares
+                    # the netloc including its userinfo, so it strips them too.)
+                    pass
+                else:
+                    # Auth headers are not stripped when the redirect is same-origin.
+                    # Each of our tests uses one of these headers, but not both.
+                    self.assertTrue(
+                        "Authorization" in echoed_headers or "Cookie" in echoed_headers
+                    )
 
 
 class TriggerHandler(RequestHandler):
@@ -229,6 +294,12 @@ class SimpleHTTPClientTestMixin(object):
         self.assertTrue(response.request.url.endswith("/countdown/5"))
         self.assertTrue(response.effective_url.endswith("/countdown/2"))
         self.assertTrue(response.headers["Location"].endswith("/countdown/1"))
+
+    def test_invalid_host_or_port(self):
+        for bad_url in ["http://127.0.0.1:99999/", "http:///", "http://user@/"]:
+            with subTest(self, bad_url):
+                with self.assertRaises(ValueError):
+                    self.fetch(bad_url, raise_error=True)
 
     def test_header_reuse(self):
         # Apps may reuse a headers object if they are only passing in constant
@@ -636,7 +707,10 @@ class HostnameMappingTestCase(AsyncHTTPTestCase):
             })
 
     def get_app(self):
-        return Application([url("/hello", HelloWorldHandler), ])
+        return Application([
+            url("/hello", HelloWorldHandler),
+            url("/redirect", RedirectHandler),
+        ])
 
     def test_hostname_mapping(self):
         response = self.fetch(
@@ -648,6 +722,19 @@ class HostnameMappingTestCase(AsyncHTTPTestCase):
         response = self.fetch('http://foo.example.com:8000/hello')
         response.rethrow()
         self.assertEqual(response.body, b'Hello world!')
+
+    def test_redirect_strips_userinfo_from_ipv6_url(self):
+        # Removing the userinfo from a cross-origin redirect keeps the
+        # brackets around an IPv6 address. (The mapping sends the request to
+        # the test server, so this doesn't need IPv6.)
+        self.http_client.close()
+        self.http_client = SimpleAsyncHTTPClient(
+            hostname_mapping={("::1", 8000): ("127.0.0.1", self.get_http_port())})
+        response = self.fetch(
+            "/redirect?url=" + url_escape("http://user@[::1]:8000/hello", plus=False))
+        response.rethrow()
+        self.assertEqual(response.effective_url, "http://[::1]:8000/hello")
+        self.assertEqual(response.body, b"Hello world!")
 
 
 class ResolveTimeoutTestCase(AsyncHTTPTestCase):
